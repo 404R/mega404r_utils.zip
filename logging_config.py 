@@ -1,0 +1,800 @@
+# === utils/logging_config.py ===
+"""
+Enhanced Logging Configuration for Mega404r
+Comprehensive logging system with structured logging, multiple handlers, and advanced features
+"""
+
+import logging
+import logging.handlers
+import sys
+import os
+import json
+import time
+import threading
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Dict, List, Optional, Any, Union, Callable
+from dataclasses import dataclass, asdict
+from enum import Enum
+import traceback
+import socket
+import queue
+import atexit
+
+# Try to import structured logging libraries
+try:
+    import structlog
+
+    STRUCTLOG_AVAILABLE = True
+except ImportError:
+    STRUCTLOG_AVAILABLE = False
+    print("⚠️ structlog not available. Install with: pip install structlog")
+
+# Try to import colorama for colored console output
+try:
+    import colorama
+    from colorama import Fore, Back, Style
+
+    colorama.init()
+    COLORAMA_AVAILABLE = True
+except ImportError:
+    COLORAMA_AVAILABLE = False
+
+
+    # Fallback color codes for Unix systems
+    class Fore:
+        RED = '\033[91m'
+        GREEN = '\033[92m'
+        YELLOW = '\033[93m'
+        BLUE = '\033[94m'
+        MAGENTA = '\033[95m'
+        CYAN = '\033[96m'
+        WHITE = '\033[97m'
+        RESET = '\033[0m'
+
+
+    class Style:
+        BRIGHT = '\033[1m'
+        RESET_ALL = '\033[0m'
+
+class LogLevel(Enum):
+    """Enhanced log levels with descriptions"""
+    TRACE = (5, "TRACE", Fore.MAGENTA)
+    DEBUG = (10, "DEBUG", Fore.CYAN)
+    INFO = (20, "INFO", Fore.GREEN)
+    WARNING = (30, "WARNING", Fore.YELLOW)
+    ERROR = (40, "ERROR", Fore.RED)
+    CRITICAL = (50, "CRITICAL", Fore.RED + Style.BRIGHT)
+    SECURITY = (45, "SECURITY", Fore.MAGENTA + Style.BRIGHT)
+
+class LogCategory(Enum):
+    """Log categories for better organization"""
+    SYSTEM = "system"
+    SECURITY = "security"
+    AI_PROVIDER = "ai_provider"
+    WEB_TOOLS = "web_tools"
+    KALI_TOOLS = "kali_tools"
+    USER_ACTION = "user_action"
+    PERFORMANCE = "performance"
+    ERROR = "error"
+    AUDIT = "audit"
+
+@dataclass
+class LogEntry:
+    """Structured log entry"""
+    timestamp: str
+    level: str
+    category: str
+    component: str
+    message: str
+    metadata: Dict[str, Any]
+    user_id: Optional[str] = None
+    session_id: Optional[str] = None
+    request_id: Optional[str] = None
+    duration: Optional[float] = None
+    stack_trace: Optional[str] = None
+
+class ColoredFormatter(logging.Formatter):
+    """Custom formatter with colors and enhanced formatting"""
+
+    def __init__(self, use_colors: bool = True, include_component: bool = True):
+        self.use_colors = use_colors and (COLORAMA_AVAILABLE or os.name != 'nt')
+        self.include_component = include_component
+
+        # Format strings
+        self.base_format = "{timestamp} | {level:<8} | {component} | {message}"
+        if not include_component:
+            self.base_format = "{timestamp} | {level:<8} | {message}"
+
+        super().__init__()
+
+    def format(self, record):
+        # Extract custom attributes
+        component = getattr(record, 'component', record.name)
+        category = getattr(record, 'category', 'general')
+        metadata = getattr(record, 'metadata', {})
+
+        # Format timestamp
+        timestamp = datetime.fromtimestamp(record.created).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+
+        # Get color for level
+        level_color = ""
+        reset_color = ""
+        if self.use_colors:
+            for log_level in LogLevel:
+                if record.levelno == log_level.value[0]:
+                    level_color = log_level.value[2]
+                    reset_color = Style.RESET_ALL
+                    break
+
+        # Format the main message
+        formatted_msg = self.base_format.format(
+            timestamp=timestamp,
+            level=f"{level_color}{record.levelname}{reset_color}",
+            component=f"{Fore.BLUE}{component}{Style.RESET_ALL}" if self.use_colors else component,
+            message=record.getMessage()
+        )
+
+        # Add metadata if present
+        if metadata:
+            metadata_str = json.dumps(metadata, separators=(',', ':'))
+            formatted_msg += f" | {Fore.CYAN}META{Style.RESET_ALL}: {metadata_str}" if self.use_colors else f" | META: {metadata_str}"
+
+        # Add exception info if present
+        if record.exc_info:
+            formatted_msg += f"\n{self.formatException(record.exc_info)}"
+
+        return formatted_msg
+
+class JSONFormatter(logging.Formatter):
+    """JSON formatter for structured logging"""
+
+    def format(self, record):
+        log_entry = {
+            "timestamp": datetime.fromtimestamp(record.created).isoformat(),
+            "level": record.levelname,
+            "component": getattr(record, 'component', record.name),
+            "category": getattr(record, 'category', 'general'),
+            "message": record.getMessage(),
+            "module": record.module,
+            "function": record.funcName,
+            "line": record.lineno,
+            "thread": record.thread,
+            "thread_name": record.threadName,
+            "process": record.process
+        }
+
+        # Add custom attributes
+        for attr in ['user_id', 'session_id', 'request_id', 'duration', 'metadata']:
+            if hasattr(record, attr):
+                log_entry[attr] = getattr(record, attr)
+
+        # Add exception info
+        if record.exc_info:
+            log_entry["exception"] = {
+                "type": record.exc_info[0].__name__,
+                "message": str(record.exc_info[1]),
+                "traceback": self.formatException(record.exc_info)
+            }
+
+        return json.dumps(log_entry, default=str)
+
+class SecurityLogHandler(logging.Handler):
+    """Special handler for security-related logs"""
+
+    def __init__(self, security_log_file: str = "security.log"):
+        super().__init__()
+        self.security_log_file = Path(security_log_file)
+        self.security_log_file.parent.mkdir(parents=True, exist_ok=True)
+
+        # Use RotatingFileHandler for security logs
+        self.file_handler = logging.handlers.RotatingFileHandler(
+            self.security_log_file,
+            maxBytes=50 * 1024 * 1024,  # 50MB
+            backupCount=10
+        )
+        self.file_handler.setFormatter(JSONFormatter())
+
+    def emit(self, record):
+        # Only handle security-related logs
+        if (record.levelno >= logging.WARNING or
+                getattr(record, 'category', '') == LogCategory.SECURITY.value or
+                'security' in record.getMessage().lower()):
+            self.file_handler.emit(record)
+
+class PerformanceLogHandler(logging.Handler):
+    """Handler for performance metrics"""
+
+    def __init__(self, performance_log_file: str = "performance.log"):
+        super().__init__()
+        self.performance_log_file = Path(performance_log_file)
+        self.performance_log_file.parent.mkdir(parents=True, exist_ok=True)
+
+        self.file_handler = logging.handlers.TimedRotatingFileHandler(
+            self.performance_log_file,
+            when='midnight',
+            interval=1,
+            backupCount=30
+        )
+        self.file_handler.setFormatter(JSONFormatter())
+
+    def emit(self, record):
+        # Only handle performance-related logs
+        if (hasattr(record, 'duration') or
+                getattr(record, 'category', '') == LogCategory.PERFORMANCE.value):
+            self.file_handler.emit(record)
+
+class LoggingManager:
+    """Central logging management system"""
+
+    def __init__(self,
+                 app_name: str = "Mega404r",
+                 log_level: str = "INFO",
+                 log_dir: str = "logs",
+                 enable_console: bool = True,
+                 enable_file: bool = True,
+                 enable_json: bool = True,
+                 enable_security_log: bool = True,
+                 enable_performance_log: bool = True,
+                 max_file_size: int = 100 * 1024 * 1024,  # 100MB
+                 backup_count: int = 5):
+
+        self.app_name = app_name
+        self.log_level = getattr(logging, log_level.upper(), logging.INFO)
+        self.log_dir = Path(log_dir)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+        # Configuration
+        self.config = {
+            "enable_console": enable_console,
+            "enable_file": enable_file,
+            "enable_json": enable_json,
+            "enable_security_log": enable_security_log,
+            "enable_performance_log": enable_performance_log,
+            "max_file_size": max_file_size,
+            "backup_count": backup_count
+        }
+
+        # Statistics
+        self.stats = {
+            "total_logs": 0,
+            "logs_by_level": {level.name: 0 for level in LogLevel},
+            "logs_by_category": {cat.value: 0 for cat in LogCategory},
+            "start_time": datetime.now(),
+            "errors": [],
+            "warnings": []
+        }
+
+        # Thread safety
+        self.lock = threading.Lock()
+
+        # Initialize logging system
+        self._setup_logging()
+
+        # Register cleanup
+        atexit.register(self._cleanup)
+
+    def _setup_logging(self):
+        """Setup the complete logging system"""
+        try:
+            # Configure root logger
+            root_logger = logging.getLogger()
+            root_logger.setLevel(self.log_level)
+
+            # Clear existing handlers
+            root_logger.handlers.clear()
+
+            # Add custom level for TRACE and SECURITY
+            logging.addLevelName(LogLevel.TRACE.value[0], LogLevel.TRACE.value[1])
+            logging.addLevelName(LogLevel.SECURITY.value[0], LogLevel.SECURITY.value[1])
+
+            # Setup handlers
+            self._setup_console_handler()
+            self._setup_file_handlers()
+            self._setup_special_handlers()
+
+            # Configure structured logging if available
+            if STRUCTLOG_AVAILABLE:
+                self._setup_structlog()
+
+            # Create application logger
+            self.logger = logging.getLogger(self.app_name)
+            self.logger.info("Logging system initialized", extra={
+                "component": "logging_manager",
+                "category": LogCategory.SYSTEM.value,
+                "metadata": {"config": self.config}
+            })
+
+        except Exception as e:
+            print(f"Failed to setup logging: {e}")
+            # Fallback to basic logging
+            logging.basicConfig(level=self.log_level)
+
+    def _setup_console_handler(self):
+        """Setup console handler with colors"""
+        if not self.config["enable_console"]:
+            return
+
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setFormatter(ColoredFormatter(use_colors=True))
+        console_handler.setLevel(self.log_level)
+
+        # Add filter for console output
+        def console_filter(record):
+            # Don't spam console with trace/debug in production
+            if self.log_level > logging.DEBUG and record.levelno <= logging.DEBUG:
+                return False
+            return True
+
+        console_handler.addFilter(console_filter)
+        logging.getLogger().addHandler(console_handler)
+
+    def _setup_file_handlers(self):
+        """Setup file-based handlers"""
+        if not self.config["enable_file"]:
+            return
+
+        # Main application log
+        main_log_file = self.log_dir / f"{self.app_name.lower()}.log"
+        file_handler = logging.handlers.RotatingFileHandler(
+            main_log_file,
+            maxBytes=self.config["max_file_size"],
+            backupCount=self.config["backup_count"]
+        )
+        file_handler.setFormatter(ColoredFormatter(use_colors=False))
+        file_handler.setLevel(logging.DEBUG)  # File gets everything
+        logging.getLogger().addHandler(file_handler)
+
+        # JSON structured log
+        if self.config["enable_json"]:
+            json_log_file = self.log_dir / f"{self.app_name.lower()}_structured.jsonl"
+            json_handler = logging.handlers.RotatingFileHandler(
+                json_log_file,
+                maxBytes=self.config["max_file_size"],
+                backupCount=self.config["backup_count"]
+            )
+            json_handler.setFormatter(JSONFormatter())
+            json_handler.setLevel(logging.INFO)
+            logging.getLogger().addHandler(json_handler)
+
+    def _setup_special_handlers(self):
+        """Setup specialized handlers"""
+        if self.config["enable_security_log"]:
+            security_handler = SecurityLogHandler(
+                self.log_dir / "security.log"
+            )
+            logging.getLogger().addHandler(security_handler)
+
+        if self.config["enable_performance_log"]:
+            performance_handler = PerformanceLogHandler(
+                self.log_dir / "performance.log"
+            )
+            logging.getLogger().addHandler(performance_handler)
+
+    def _setup_structlog(self):
+        """Setup structured logging with structlog"""
+        try:
+            structlog.configure(
+                processors=[
+                    structlog.stdlib.filter_by_level,
+                    structlog.stdlib.add_logger_name,
+                    structlog.stdlib.add_log_level,
+                    structlog.stdlib.PositionalArgumentsFormatter(),
+                    structlog.processors.TimeStamper(fmt="iso"),
+                    structlog.processors.StackInfoRenderer(),
+                    structlog.processors.format_exc_info,
+                    structlog.processors.UnicodeDecoder(),
+                    structlog.processors.JSONRenderer()
+                ],
+                context_class=dict,
+                logger_factory=structlog.stdlib.LoggerFactory(),
+                wrapper_class=structlog.stdlib.BoundLogger,
+                cache_logger_on_first_use=True,
+            )
+        except Exception as e:
+            print(f"Failed to setup structlog: {e}")
+
+    def get_logger(self, component: str, category: LogCategory = LogCategory.SYSTEM) -> logging.Logger:
+        """Get a logger for a specific component"""
+        logger = logging.getLogger(f"{self.app_name}.{component}")
+
+        # Add custom methods to logger
+        def log_with_context(level, message, **kwargs):
+            extra = {
+                "component": component,
+                "category": category.value,
+                "metadata": kwargs
+            }
+            logger.log(level, message, extra=extra)
+
+        # Add convenience methods
+        logger.trace = lambda msg, **kwargs: log_with_context(LogLevel.TRACE.value[0], msg, **kwargs)
+        logger.security = lambda msg, **kwargs: log_with_context(LogLevel.SECURITY.value[0], msg, **kwargs)
+        logger.performance = lambda msg, duration=None, **kwargs: log_with_context(
+            logging.INFO, msg, duration=duration, **kwargs
+        )
+
+        return logger
+
+    def log_performance(self, component: str, operation: str, duration: float, **metadata):
+        """Log performance metrics"""
+        logger = self.get_logger(component, LogCategory.PERFORMANCE)
+        logger.performance(
+            f"Performance: {operation} completed in {duration:.3f}s",
+            duration=duration,
+            operation=operation,
+            **metadata
+        )
+
+    def log_security_event(self, component: str, event_type: str, target: str,
+                           success: bool, **metadata):
+        """Log security events"""
+        logger = self.get_logger(component, LogCategory.SECURITY)
+        logger.security(
+            f"Security Event: {event_type} on {target} - {'SUCCESS' if success else 'FAILED'}",
+            event_type=event_type,
+            target=target,
+            success=success,
+            **metadata
+        )
+
+    def log_user_action(self, user_id: str, action: str, component: str, **metadata):
+        """Log user actions for audit"""
+        logger = self.get_logger(component, LogCategory.USER_ACTION)
+        logger.info(
+            f"User Action: {user_id} performed {action}",
+            extra={
+                "component": component,
+                "category": LogCategory.USER_ACTION.value,
+                "user_id": user_id,
+                "metadata": {"action": action, **metadata}
+            }
+        )
+
+    def log_ai_provider_call(self, provider: str, model: str, duration: float,
+                             success: bool, tokens_used: int = 0, **metadata):
+        """Log AI provider API calls"""
+        logger = self.get_logger("ai_provider", LogCategory.AI_PROVIDER)
+        logger.info(
+            f"AI Provider Call: {provider}/{model} - {'SUCCESS' if success else 'FAILED'} ({duration:.3f}s)",
+            extra={
+                "component": "ai_provider",
+                "category": LogCategory.AI_PROVIDER.value,
+                "metadata": {
+                    "provider": provider,
+                    "model": model,
+                    "duration": duration,
+                    "success": success,
+                    "tokens_used": tokens_used,
+                    **metadata
+                }
+            }
+        )
+
+    def get_statistics(self) -> Dict[str, Any]:
+        """Get logging statistics"""
+        with self.lock:
+            uptime = (datetime.now() - self.stats["start_time"]).total_seconds()
+
+            return {
+                "uptime_seconds": uptime,
+                "total_logs": self.stats["total_logs"],
+                "logs_by_level": self.stats["logs_by_level"].copy(),
+                "logs_by_category": self.stats["logs_by_category"].copy(),
+                "recent_errors": self.stats["errors"][-10:],
+                "recent_warnings": self.stats["warnings"][-10:],
+                "config": self.config.copy(),
+                "log_files": self._get_log_files_info()
+            }
+
+    def _get_log_files_info(self) -> List[Dict[str, Any]]:
+        """Get information about log files"""
+        log_files = []
+
+        for log_file in self.log_dir.glob("*.log*"):
+            try:
+                stat = log_file.stat()
+                log_files.append({
+                    "filename": log_file.name,
+                    "size_bytes": stat.st_size,
+                    "size_mb": round(stat.st_size / (1024 * 1024), 2),
+                    "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                    "path": str(log_file)
+                })
+            except Exception:
+                continue
+
+        return sorted(log_files, key=lambda x: x["modified"], reverse=True)
+
+    def cleanup_old_logs(self, days_to_keep: int = 30) -> Dict[str, int]:
+        """Clean up old log files"""
+        cutoff_date = datetime.now() - timedelta(days=days_to_keep)
+        deleted_count = 0
+        freed_bytes = 0
+
+        try:
+            for log_file in self.log_dir.glob("*.log*"):
+                try:
+                    stat = log_file.stat()
+                    if datetime.fromtimestamp(stat.st_mtime) < cutoff_date:
+                        freed_bytes += stat.st_size
+                        log_file.unlink()
+                        deleted_count += 1
+                except Exception:
+                    continue
+
+            self.logger.info(
+                f"Log cleanup completed: {deleted_count} files deleted, {freed_bytes / (1024 * 1024):.2f}MB freed",
+                extra={
+                    "component": "log_manager",
+                    "category": LogCategory.SYSTEM.value,
+                    "metadata": {
+                        "deleted_count": deleted_count,
+                        "freed_mb": round(freed_bytes / (1024 * 1024), 2)
+                    }
+                }
+            )
+
+            return {
+                "deleted_files": deleted_count,
+                "freed_bytes": freed_bytes,
+                "freed_mb": round(freed_bytes / (1024 * 1024), 2)
+            }
+
+        except Exception as e:
+            self.logger.error(f"Log cleanup failed: {e}")
+            return {"error": str(e)}
+
+    def export_logs(self, start_date: datetime = None, end_date: datetime = None,
+                    level_filter: str = None, category_filter: str = None,
+                    output_file: str = None) -> str:
+        """Export logs with filters"""
+        try:
+            if not output_file:
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                output_file = f"logs_export_{timestamp}.json"
+
+            # Read and filter logs
+            exported_logs = []
+
+            # This is a simplified version - in practice, you'd want to parse log files
+            # For now, we'll just export current statistics and recent activity
+            export_data = {
+                "export_info": {
+                    "timestamp": datetime.now().isoformat(),
+                    "start_date": start_date.isoformat() if start_date else None,
+                    "end_date": end_date.isoformat() if end_date else None,
+                    "level_filter": level_filter,
+                    "category_filter": category_filter
+                },
+                "statistics": self.get_statistics(),
+                "log_files": self._get_log_files_info()
+            }
+
+            with open(output_file, 'w') as f:
+                json.dump(export_data, f, indent=2, default=str)
+
+            return output_file
+
+        except Exception as e:
+            self.logger.error(f"Log export failed: {e}")
+            return ""
+
+    def _cleanup(self):
+        """Cleanup logging resources"""
+        try:
+            # Flush all handlers
+            for handler in logging.getLogger().handlers:
+                handler.flush()
+                if hasattr(handler, 'close'):
+                    handler.close()
+        except Exception:
+            pass
+
+# Context managers for logging
+class LoggingContext:
+    """Context manager for logging with automatic timing"""
+
+    def __init__(self, logger: logging.Logger, operation: str, level: int = logging.INFO):
+        self.logger = logger
+        self.operation = operation
+        self.level = level
+        self.start_time = None
+
+    def __enter__(self):
+        self.start_time = time.time()
+        self.logger.log(self.level, f"Starting: {self.operation}")
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        duration = time.time() - self.start_time
+
+        if exc_type is None:
+            self.logger.log(self.level, f"Completed: {self.operation} ({duration:.3f}s)")
+        else:
+            self.logger.error(f"Failed: {self.operation} ({duration:.3f}s) - {exc_val}")
+
+        return False  # Don't suppress exceptions
+
+# Decorators for automatic logging
+def log_function_call(logger: logging.Logger = None, level: int = logging.DEBUG):
+    """Decorator to log function calls"""
+
+    def decorator(func):
+        def wrapper(*args, **kwargs):
+            func_logger = logger or logging.getLogger(func.__module__)
+
+            start_time = time.time()
+            func_logger.log(level, f"Calling function: {func.__name__}")
+
+            try:
+                result = func(*args, **kwargs)
+                duration = time.time() - start_time
+                func_logger.log(level, f"Function {func.__name__} completed ({duration:.3f}s)")
+                return result
+            except Exception as e:
+                duration = time.time() - start_time
+                func_logger.error(f"Function {func.__name__} failed ({duration:.3f}s): {e}")
+                raise
+
+        return wrapper
+
+    return decorator
+
+def log_performance(logger: logging.Logger = None):
+    """Decorator to log performance metrics"""
+
+    def decorator(func):
+        def wrapper(*args, **kwargs):
+            func_logger = logger or logging.getLogger(func.__module__)
+
+            start_time = time.time()
+            try:
+                result = func(*args, **kwargs)
+                duration = time.time() - start_time
+
+                func_logger.info(
+                    f"Performance: {func.__name__} executed in {duration:.3f}s",
+                    extra={
+                        "component": func.__module__,
+                        "category": LogCategory.PERFORMANCE.value,
+                        "metadata": {
+                            "function": func.__name__,
+                            "duration": duration,
+                            "success": True
+                        }
+                    }
+                )
+                return result
+            except Exception as e:
+                duration = time.time() - start_time
+                func_logger.error(
+                    f"Performance: {func.__name__} failed after {duration:.3f}s",
+                    extra={
+                        "component": func.__module__,
+                        "category": LogCategory.PERFORMANCE.value,
+                        "metadata": {
+                            "function": func.__name__,
+                            "duration": duration,
+                            "success": False,
+                            "error": str(e)
+                        }
+                    }
+                )
+                raise
+
+        return wrapper
+
+    return decorator
+
+# Global logging manager instance
+_logging_manager = None
+
+def setup_logging(app_name: str = "Mega404r",
+                  log_level: str = "INFO",
+                  log_dir: str = "logs",
+                  **kwargs) -> LoggingManager:
+    """Setup enhanced logging system"""
+    global _logging_manager
+
+    if _logging_manager is None:
+        _logging_manager = LoggingManager(
+            app_name=app_name,
+            log_level=log_level,
+            log_dir=log_dir,
+            **kwargs
+        )
+
+    return _logging_manager
+
+def get_logger(component: str, category: LogCategory = LogCategory.SYSTEM) -> logging.Logger:
+    """Get a logger for a component"""
+    if _logging_manager is None:
+        setup_logging()
+
+    return _logging_manager.get_logger(component, category)
+
+def get_logging_stats() -> Dict[str, Any]:
+    """Get logging statistics"""
+    if _logging_manager is None:
+        return {"error": "Logging not initialized"}
+
+    return _logging_manager.get_statistics()
+
+# Utility functions
+def log_startup_banner(app_name: str, version: str, **metadata):
+    """Log application startup banner"""
+    logger = get_logger("startup", LogCategory.SYSTEM)
+
+    banner = f"""
+{'=' * 60}
+🚀 {app_name} v{version} Starting Up
+{'=' * 60}
+System Information:
+- Python: {sys.version.split()[0]}
+- Platform: {sys.platform}
+- PID: {os.getpid()}
+- Log Directory: {Path('logs').absolute()}
+{'=' * 60}
+"""
+
+    logger.info(banner.strip(), extra={
+        "component": "startup",
+        "category": LogCategory.SYSTEM.value,
+        "metadata": {
+            "app_name": app_name,
+            "version": version,
+            "python_version": sys.version.split()[0],
+            "platform": sys.platform,
+            "pid": os.getpid(),
+            **metadata
+        }
+    })
+
+def log_shutdown(app_name: str):
+    """Log application shutdown"""
+    logger = get_logger("shutdown", LogCategory.SYSTEM)
+    logger.info(f"🛑 {app_name} shutting down gracefully")
+
+# Export main classes and functions
+__all__ = [
+    'LoggingManager',
+    'LogLevel',
+    'LogCategory',
+    'LogEntry',
+    'ColoredFormatter',
+    'JSONFormatter',
+    'LoggingContext',
+    'setup_logging',
+    'get_logger',
+    'get_logging_stats',
+    'log_function_call',
+    'log_performance',
+    'log_startup_banner',
+    'log_shutdown'
+]
+# Main execution for testing
+if __name__ == "__main__":
+    print("📝 Enhanced Logging Configuration Loaded")
+
+    # Test logging system
+    manager = setup_logging("TestApp", "DEBUG")
+
+    # Test different loggers
+    system_logger = get_logger("system", LogCategory.SYSTEM)
+    security_logger = get_logger("security", LogCategory.SECURITY)
+
+    # Test various log levels
+    system_logger.info("System initialized successfully")
+    system_logger.warning("This is a warning message")
+    security_logger.security("Security event detected", target="test.com", success=True)
+
+    # Test performance logging
+    with LoggingContext(system_logger, "test_operation"):
+        time.sleep(0.1)  # Simulate work
+
+    # Test statistics
+    stats = get_logging_stats()
+    print(f"Logging stats: {stats['total_logs']} total logs")
+
+    print("🚀 Enhanced Logging System ready for integration!")
